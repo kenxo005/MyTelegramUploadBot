@@ -169,6 +169,9 @@ importers:
       '@workspace/db':
         specifier: workspace:*
         version: link:../../lib/db
+      big-integer:
+        specifier: ^1.6.52
+        version: 1.6.52
       content-disposition:
         specifier: ^1.1.0
         version: 1.1.0
