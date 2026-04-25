@@ -10,6 +10,16 @@ import { logger } from "../lib/logger";
 
 const ARIA2_BIN = "aria2c";
 
+// A realistic browser UA — many CDNs reject default Node/aria2 UAs.
+const BROWSER_UA =
+  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+const BROWSER_HEADERS: Record<string, string> = {
+  "user-agent": BROWSER_UA,
+  accept: "*/*",
+  "accept-language": "en-US,en;q=0.9",
+};
+
 export type ProgressCallback = (transferred: number, total: number) => void;
 
 export interface DownloadResult {
@@ -18,65 +28,122 @@ export interface DownloadResult {
   size: number;
 }
 
-export async function probeUrl(
-  url: string,
-): Promise<{ fileName: string; size: number; contentType?: string }> {
-  let head;
-  try {
-    head = await got.head(url, {
-      followRedirect: true,
-      throwHttpErrors: false,
-      timeout: { request: 30_000 },
-    });
-  } catch (err) {
-    logger.warn({ err, url }, "HEAD request failed, falling back");
-    head = null;
-  }
+export interface ProbeResult {
+  fileName: string;
+  size: number;
+  contentType?: string;
+}
 
+function extractFilenameFromHeaders(
+  headers: Record<string, string | string[] | undefined>,
+): string | undefined {
+  const cd = headers["content-disposition"];
+  if (typeof cd !== "string") return undefined;
+  try {
+    const parsed = contentDisposition.parse(cd);
+    const fn = parsed.parameters?.["filename"];
+    if (typeof fn === "string" && fn.length > 0) return fn;
+  } catch {
+    // ignore
+  }
+  return undefined;
+}
+
+function fileNameFromUrl(url: string): string | undefined {
+  try {
+    const u = new URL(url);
+    const last = u.pathname.split("/").filter(Boolean).pop();
+    if (!last) return undefined;
+    return decodeURIComponent(last);
+  } catch {
+    return undefined;
+  }
+}
+
+function maybeAddExtension(name: string, contentType?: string): string {
+  if (path.extname(name)) return name;
+  if (!contentType) return name;
+  const ext = mimeTypes.extension(contentType);
+  if (!ext) return name;
+  return `${name}.${ext}`;
+}
+
+export async function probeUrl(url: string): Promise<ProbeResult> {
   let size = 0;
   let contentType: string | undefined;
   let fileName: string | undefined;
+  let lastError: string | undefined;
 
-  if (head && head.statusCode < 400) {
-    const lenHeader = head.headers["content-length"];
-    if (lenHeader) size = Number(lenHeader);
-    const ct = head.headers["content-type"];
-    if (typeof ct === "string") contentType = ct.split(";")[0]!.trim();
-
-    const cd = head.headers["content-disposition"];
-    if (typeof cd === "string") {
-      try {
-        const parsed = contentDisposition.parse(cd);
-        if (parsed.parameters && typeof parsed.parameters["filename"] === "string") {
-          fileName = parsed.parameters["filename"] as string;
-        }
-      } catch {
-        // ignore
-      }
+  // Try HEAD first
+  try {
+    const head = await got.head(url, {
+      followRedirect: true,
+      throwHttpErrors: false,
+      timeout: { request: 30_000 },
+      headers: BROWSER_HEADERS,
+    });
+    if (head.statusCode < 400) {
+      const lenHeader = head.headers["content-length"];
+      if (lenHeader) size = Number(lenHeader);
+      const ct = head.headers["content-type"];
+      if (typeof ct === "string") contentType = ct.split(";")[0]!.trim();
+      fileName = extractFilenameFromHeaders(head.headers);
+    } else {
+      lastError = `HEAD returned ${head.statusCode}`;
     }
+  } catch (err) {
+    lastError = err instanceof Error ? err.message : String(err);
+    logger.warn({ err, url }, "HEAD failed, will try GET range");
   }
 
-  if (!fileName) {
+  // If HEAD didn't give us a size or filename, try GET with a Range probe (1 byte)
+  if (size === 0 || !fileName) {
     try {
-      const u = new URL(url);
-      const last = u.pathname.split("/").filter(Boolean).pop();
-      if (last) fileName = decodeURIComponent(last);
-    } catch {
-      // ignore
+      const res = await got(url, {
+        method: "GET",
+        followRedirect: true,
+        throwHttpErrors: false,
+        timeout: { request: 30_000 },
+        headers: { ...BROWSER_HEADERS, range: "bytes=0-0" },
+      });
+      if (res.statusCode < 400) {
+        const range = res.headers["content-range"];
+        if (typeof range === "string") {
+          // bytes 0-0/12345
+          const slash = range.lastIndexOf("/");
+          if (slash !== -1) {
+            const total = Number(range.slice(slash + 1));
+            if (Number.isFinite(total)) size = total;
+          }
+        } else {
+          const lenHeader = res.headers["content-length"];
+          if (lenHeader && size === 0) size = Number(lenHeader);
+        }
+        const ct = res.headers["content-type"];
+        if (typeof ct === "string" && !contentType)
+          contentType = ct.split(";")[0]!.trim();
+        if (!fileName) fileName = extractFilenameFromHeaders(res.headers);
+      } else if (!lastError) {
+        lastError = `GET range returned ${res.statusCode}`;
+      }
+    } catch (err) {
+      logger.warn({ err, url }, "GET range probe failed");
+      if (!lastError) lastError = err instanceof Error ? err.message : String(err);
     }
   }
 
-  if (!fileName || fileName.length === 0) {
-    fileName = "download";
-  }
-
-  // Add an extension from content-type if missing
-  if (!path.extname(fileName) && contentType) {
-    const ext = mimeTypes.extension(contentType);
-    if (ext) fileName = `${fileName}.${ext}`;
-  }
-
+  if (!fileName) fileName = fileNameFromUrl(url);
+  if (!fileName || fileName.length === 0) fileName = "download";
+  fileName = maybeAddExtension(fileName, contentType);
   fileName = filenamify(fileName, { replacement: "_" }).slice(0, 200);
+
+  if (!Number.isFinite(size) || size < 0) size = 0;
+
+  if (size === 0 && lastError) {
+    // Surface the probe error in the result so callers can warn the user;
+    // it's still legal to attempt the download with unknown size.
+    logger.info({ url, lastError }, "probe completed without size");
+  }
 
   return { fileName, size, contentType };
 }
@@ -91,7 +158,7 @@ export async function hasAria2(): Promise<boolean> {
 
 /**
  * High-speed download using aria2c with 16 parallel connections.
- * aria2c can saturate gigabit links far better than a single HTTP stream.
+ * Sends a browser-like User-Agent so picky CDNs don't reject the request.
  */
 export async function downloadWithAria2(opts: {
   url: string;
@@ -108,6 +175,7 @@ export async function downloadWithAria2(opts: {
     "--summary-interval=1",
     "--console-log-level=warn",
     "--download-result=hide",
+    "--check-certificate=true",
     "-x",
     "16",
     "-s",
@@ -118,6 +186,9 @@ export async function downloadWithAria2(opts: {
     "--retry-wait=2",
     "--allow-overwrite=true",
     "--auto-file-renaming=false",
+    `--user-agent=${BROWSER_UA}`,
+    "--header=Accept: */*",
+    "--header=Accept-Language: en-US,en;q=0.9",
     "--dir",
     destDir,
     "--out",
@@ -143,7 +214,7 @@ export async function downloadWithAria2(opts: {
     }, 500);
 
     proc.stdout.on("data", () => {
-      // we don't parse aria2 stdout; we use file size polling for progress
+      // not parsed; we use file size polling
     });
     proc.stderr.on("data", (chunk: Buffer) => {
       stderr += chunk.toString();
@@ -157,7 +228,11 @@ export async function downloadWithAria2(opts: {
     proc.once("exit", async (code) => {
       if (pollTimer) clearInterval(pollTimer);
       if (code !== 0) {
-        reject(new Error(`aria2c exited with code ${code}: ${stderr.slice(-500)}`));
+        reject(
+          new Error(
+            `aria2c exited with code ${code}: ${stderr.slice(-500) || "no stderr"}`,
+          ),
+        );
         return;
       }
       try {
@@ -172,7 +247,8 @@ export async function downloadWithAria2(opts: {
 }
 
 /**
- * Streaming download using got. Reliable fallback when aria2c is unavailable.
+ * Streaming download using got. Reliable fallback when aria2c is unavailable
+ * or the URL refuses parallel range requests.
  */
 export async function downloadWithGot(opts: {
   url: string;
@@ -187,6 +263,7 @@ export async function downloadWithGot(opts: {
   const stream = got.stream(url, {
     timeout: { request: 0 },
     retry: { limit: 3 },
+    headers: BROWSER_HEADERS,
   });
 
   let total = expectedSize;

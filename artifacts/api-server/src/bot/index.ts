@@ -3,8 +3,9 @@ import path from "node:path";
 import { TelegramClient } from "telegram";
 import { StringSession } from "telegram/sessions/index.js";
 import { NewMessage } from "telegram/events/index.js";
+import { CallbackQuery } from "telegram/events/CallbackQuery.js";
 import { logger } from "../lib/logger";
-import { handleMessage } from "./handlers";
+import { handleCallback, handleMessage } from "./handlers";
 
 const SESSION_FILE = path.join(process.cwd(), ".telegram-bot-session");
 
@@ -51,18 +52,15 @@ export async function startTelegramBot(): Promise<TelegramClient | null> {
     requestRetries: 5,
     autoReconnect: true,
     useWSS: false,
+    maxConcurrentDownloads: 16,
   });
 
-  // Silence gramjs's noisy default console logger.
-  // gramjs has its own LogLevel enum; only show errors.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   (client as unknown as { setLogLevel?: (lvl: string) => void }).setLogLevel?.(
     "error",
   );
 
-  await client.start({
-    botAuthToken: botToken,
-  });
+  await client.start({ botAuthToken: botToken });
 
   const saved = client.session.save();
   if (typeof saved === "string" && saved !== sessionString) {
@@ -78,9 +76,17 @@ export async function startTelegramBot(): Promise<TelegramClient | null> {
     try {
       await handleMessage(client, event);
     } catch (err) {
-      logger.error({ err }, "Top-level handler failed");
+      logger.error({ err }, "NewMessage handler failed");
     }
   }, new NewMessage({}));
+
+  client.addEventHandler(async (event) => {
+    try {
+      await handleCallback(client, event);
+    } catch (err) {
+      logger.error({ err }, "CallbackQuery handler failed");
+    }
+  }, new CallbackQuery({}));
 
   return client;
 }
