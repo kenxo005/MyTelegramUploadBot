@@ -18,15 +18,17 @@ import {
   type DownloadResult,
   type ProbeResult,
 } from "./download";
-import { probeVideo } from "./videoMeta";
-import { splitFile, type FilePart } from "./splitFile";
+import { generateThumbnail, probeVideo } from "./videoMeta";
+import { extractDirectUrl, hasYtDlp } from "./extractor";
+import { splitFile } from "./splitFile";
 import { escapeHtml, formatProgress, throttle } from "./progress";
 
 // Telegram caps a single bot upload at 2 GB; we leave 1 MB headroom per part.
 const MAX_PART_BYTES = 2 * 1024 * 1024 * 1024 - 1024 * 1024;
 // Hard ceiling — disk safety guard.
 const ABSOLUTE_MAX_BYTES = 16 * 1024 * 1024 * 1024;
-const URL_REGEX = /(https?:\/\/[^\s<>"']+)/i;
+const URL_REGEX_GLOBAL = /(https?:\/\/[^\s<>"']+)/gi;
+const URL_REGEX_SINGLE = /https?:\/\/[^\s<>"']+/i;
 const PROGRESS_EDIT_INTERVAL_MS = 2500;
 const UPLOAD_WORKERS = 16; // gramjs documents this as the maximum stable value
 const PENDING_TTL_MS = 10 * 60 * 1000;
@@ -43,7 +45,8 @@ async function getAria2Available(): Promise<boolean> {
 
 interface PendingPrompt {
   id: string;
-  url: string;
+  url: string; // resolved direct URL (post yt-dlp if needed)
+  originalUrl: string;
   defaultName: string;
   size: number;
   contentType?: string;
@@ -53,23 +56,31 @@ interface PendingPrompt {
 }
 
 interface PendingRename {
-  promptId: string;
   url: string;
   defaultName: string;
   promptMsgId: number;
   createdAt: number;
 }
 
+interface QueueJob {
+  url: string;
+  fileName: string;
+}
+
+interface ChatQueue {
+  jobs: QueueJob[];
+  processing: boolean;
+}
+
 const promptsById = new Map<string, PendingPrompt>();
 const renameByChat = new Map<string, PendingRename>();
+const queueByChat = new Map<string, ChatQueue>();
 
 function makeId(): string {
   return randomBytes(6).toString("hex");
 }
 
 function chatKey(event: NewMessageEvent | CallbackQueryEvent): string | null {
-  // NewMessage uses message.chatId; CallbackQuery uses .chatId getter.
-  // Both return BigInteger.
   const id =
     "message" in event && event.message
       ? event.message.chatId
@@ -93,29 +104,37 @@ function pruneExpired(): void {
   }
 }
 
+function isHtmlLike(contentType?: string): boolean {
+  if (!contentType) return false;
+  const ct = contentType.toLowerCase();
+  return ct.includes("text/html") || ct.includes("application/xhtml");
+}
+
 export function getWelcomeMessage(): string {
   return [
     "👋 <b>URL → Telegram Uploader</b>",
     "",
-    "Send any direct download URL and I'll download it at full speed and send it back here.",
+    "Send any direct download URL or a video page URL — I'll grab the file at full speed and post it back here.",
     "",
     "<b>Commands</b>",
     "• <code>/start</code> — show this help",
     "• <code>/help</code> — same as /start",
-    "• <code>/cancel</code> — cancel a pending rename or upload prompt",
+    "• <code>/queue</code> — show your queued downloads",
+    "• <code>/cancel</code> — clear the queue and any pending rename",
     "",
     "<b>How it works</b>",
-    "1. Paste a URL — I'll inspect it and show the detected filename",
-    "2. Tap <b>✅ Use this name</b> to keep it, <b>✏️ Rename</b> to change it (handy when a site serves a video as <code>.bin</code>), or <b>❌ Cancel</b>",
-    "3. I'll download with up to 16 parallel connections (aria2)",
-    "4. Then upload with 16 parallel workers and send the file here with live progress",
+    "1. Paste a URL (or several at once — they'll queue up)",
+    "2. Tap <b>✅ Use this name</b>, <b>✏️ Rename</b>, or <b>❌ Cancel</b>",
+    "3. I download with up to 16 parallel connections (aria2)",
+    "4. I upload with 16 parallel workers — videos get thumbnails, duration, and streaming support",
+    "",
+    "<b>Page URLs</b>",
+    "If you send a video page (YouTube, Vimeo, and 1000+ other sites supported by yt-dlp), I'll auto-extract the direct media URL.",
     "",
     "<b>Big files</b>",
-    `Files larger than ~2 GB are split into multi-part uploads automatically (each part ≤ ${prettyBytes(MAX_PART_BYTES)}). Re-join later with <code>cat file.part*</code> or 7-Zip.`,
+    `Files over ~2 GB are split automatically (each part ≤ ${prettyBytes(MAX_PART_BYTES)}). Re-join with <code>cat file.part*</code> on Linux/Mac or 7-Zip on Windows.`,
     "",
     `Hard ceiling per URL: <b>${prettyBytes(ABSOLUTE_MAX_BYTES)}</b>.`,
-    "",
-    "<b>Videos</b> get proper duration & dimensions so playback works correctly.",
   ].join("\n");
 }
 
@@ -129,20 +148,30 @@ function buildPromptButtons(id: string) {
   ];
 }
 
-function buildPromptText(probe: ProbeResult, url: string): string {
-  const sizeText = probe.size > 0 ? prettyBytes(probe.size) : "unknown";
+function buildPromptText(opts: {
+  fileName: string;
+  size: number;
+  contentType?: string;
+  originalUrl: string;
+  resolvedUrl: string;
+  extractor?: string;
+}): string {
+  const sizeText = opts.size > 0 ? prettyBytes(opts.size) : "unknown";
   const splitNote =
-    probe.size > MAX_PART_BYTES
-      ? `\n\n📦 This is larger than 2 GB — it will be split into ${Math.ceil(
-          probe.size / MAX_PART_BYTES,
-        )} parts before upload.`
+    opts.size > MAX_PART_BYTES
+      ? `\n\n📦 Larger than 2 GB — will be split into ${Math.ceil(
+          opts.size / MAX_PART_BYTES,
+        )} parts.`
       : "";
+  const extractorNote = opts.extractor
+    ? `\n🛠 Extracted via <code>${escapeHtml(opts.extractor)}</code>`
+    : "";
   return [
     `📥 <b>Detected</b>`,
-    `<code>${escapeHtml(probe.fileName)}</code>`,
+    `<code>${escapeHtml(opts.fileName)}</code>`,
     `Size: <b>${sizeText}</b>`,
-    probe.contentType ? `Type: <code>${escapeHtml(probe.contentType)}</code>` : "",
-    `🔗 <a href="${escapeHtml(url)}">source</a>${splitNote}`,
+    opts.contentType ? `Type: <code>${escapeHtml(opts.contentType)}</code>` : "",
+    `🔗 <a href="${escapeHtml(opts.originalUrl)}">source</a>${extractorNote}${splitNote}`,
   ]
     .filter(Boolean)
     .join("\n");
@@ -173,8 +202,7 @@ export async function handleMessage(
         await client.sendMessage(peer, { message: "❌ Cancelled." });
         return;
       }
-      if (URL_REGEX.test(text)) {
-        // user pasted a new URL instead — drop the rename request and treat as new
+      if (URL_REGEX_SINGLE.test(text)) {
         renameByChat.delete(key);
       } else if (text.startsWith("/")) {
         await client.sendMessage(peer, {
@@ -190,7 +218,10 @@ export async function handleMessage(
           if (defaultExt) newName += defaultExt;
         }
         renameByChat.delete(key);
-        await processUrl(client, peer, pending.url, newName);
+        await enqueueAndStart(client, peer, key, {
+          url: pending.url,
+          fileName: newName,
+        });
         return;
       }
     }
@@ -205,29 +236,79 @@ export async function handleMessage(
     return;
   }
 
+  if (text === "/queue") {
+    await sendQueueStatus(client, peer, key);
+    return;
+  }
+
   if (text === "/cancel") {
-    if (key) renameByChat.delete(key);
+    if (key) {
+      renameByChat.delete(key);
+      const q = queueByChat.get(key);
+      if (q) {
+        const cleared = q.jobs.length;
+        q.jobs.length = 0;
+        await client.sendMessage(peer, {
+          message: cleared
+            ? `🛑 Cleared ${cleared} queued job(s). Current upload (if any) will finish.`
+            : "Nothing pending.",
+        });
+        return;
+      }
+    }
     await client.sendMessage(peer, { message: "Nothing pending." });
     return;
   }
 
-  const match = text.match(URL_REGEX);
-  if (!match) {
+  const matches = Array.from(text.matchAll(URL_REGEX_GLOBAL)).map((m) => m[1]!);
+  if (matches.length === 0) {
     await client.sendMessage(peer, {
       message:
-        "❓ Please send a valid http(s) URL pointing directly to a file.\n\nExample: <code>https://example.com/big-file.zip</code>",
+        "❓ Please send a valid http(s) URL — either a direct file link or a video page URL.",
       parseMode: "html",
     });
     return;
   }
 
-  await promptForUrl(client, event, match[1]!);
+  // De-duplicate
+  const seen = new Set<string>();
+  const urls = matches.filter((u) => {
+    if (seen.has(u)) return false;
+    seen.add(u);
+    return true;
+  });
+
+  for (const url of urls) {
+    await promptForUrl(client, event, url);
+  }
+}
+
+async function sendQueueStatus(
+  client: TelegramClient,
+  peer: Api.TypeInputPeer,
+  key: string | null,
+): Promise<void> {
+  const q = key ? queueByChat.get(key) : undefined;
+  if (!q || (!q.processing && q.jobs.length === 0)) {
+    await client.sendMessage(peer, { message: "📭 Queue is empty." });
+    return;
+  }
+  const lines: string[] = [`📋 <b>Queue</b>`];
+  if (q.processing) lines.push(`▶️ Processing: 1 job in flight`);
+  q.jobs.forEach((j, i) => {
+    lines.push(`${i + 1}. <code>${escapeHtml(j.fileName)}</code>`);
+  });
+  await client.sendMessage(peer, {
+    message: lines.join("\n"),
+    parseMode: "html",
+    linkPreview: false,
+  });
 }
 
 async function promptForUrl(
   client: TelegramClient,
   event: NewMessageEvent,
-  url: string,
+  originalUrl: string,
 ): Promise<void> {
   const message = event.message;
   const peerEntity = await message.getInputChat();
@@ -242,14 +323,49 @@ async function promptForUrl(
     linkPreview: false,
   });
 
-  let probe: ProbeResult;
+  let probe: ProbeResult | null = null;
+  let probeError: string | undefined;
   try {
-    probe = await probeUrl(url);
+    probe = await probeUrl(originalUrl);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    probeError = err instanceof Error ? err.message : String(err);
+  }
+
+  // If the URL looks like a webpage (or probe failed), try yt-dlp.
+  let resolvedUrl = originalUrl;
+  let extractor: string | undefined;
+  const looksLikePage =
+    !probe ||
+    isHtmlLike(probe.contentType) ||
+    (probe.size === 0 && !!probeError);
+
+  if (looksLikePage && (await hasYtDlp())) {
     await client.editMessage(peer, {
       message: probing.id,
-      text: `❌ Could not inspect the URL.\n<code>${escapeHtml(msg.slice(0, 300))}</code>`,
+      text: `🛠 Looks like a webpage — trying to extract a direct video URL...`,
+      parseMode: "html",
+    });
+    const extracted = await extractDirectUrl(originalUrl);
+    if (extracted) {
+      resolvedUrl = extracted.url;
+      extractor = extracted.extractor;
+      // Re-probe the direct URL.
+      try {
+        const reprobe = await probeUrl(resolvedUrl);
+        // Prefer yt-dlp's filename (it has the title).
+        reprobe.fileName = extracted.fileName;
+        probe = reprobe;
+        probeError = undefined;
+      } catch (err) {
+        probeError = err instanceof Error ? err.message : String(err);
+      }
+    }
+  }
+
+  if (!probe) {
+    await client.editMessage(peer, {
+      message: probing.id,
+      text: `❌ Could not inspect the URL.\n<code>${escapeHtml((probeError ?? "unknown").slice(0, 300))}</code>`,
       parseMode: "html",
     });
     return;
@@ -258,9 +374,7 @@ async function promptForUrl(
   if (probe.size > 0 && probe.size > ABSOLUTE_MAX_BYTES) {
     await client.editMessage(peer, {
       message: probing.id,
-      text: `❌ File is too large.\n\nDetected: <b>${prettyBytes(
-        probe.size,
-      )}</b>\nMax: <b>${prettyBytes(ABSOLUTE_MAX_BYTES)}</b>`,
+      text: `❌ File is too large.\n\nDetected: <b>${prettyBytes(probe.size)}</b>\nMax: <b>${prettyBytes(ABSOLUTE_MAX_BYTES)}</b>`,
       parseMode: "html",
     });
     return;
@@ -269,7 +383,8 @@ async function promptForUrl(
   const id = makeId();
   promptsById.set(id, {
     id,
-    url,
+    url: resolvedUrl,
+    originalUrl,
     defaultName: probe.fileName,
     size: probe.size,
     contentType: probe.contentType,
@@ -280,7 +395,14 @@ async function promptForUrl(
 
   await client.editMessage(peer, {
     message: probing.id,
-    text: buildPromptText(probe, url),
+    text: buildPromptText({
+      fileName: probe.fileName,
+      size: probe.size,
+      contentType: probe.contentType,
+      originalUrl,
+      resolvedUrl,
+      extractor,
+    }),
     parseMode: "html",
     linkPreview: false,
     buttons: buildPromptButtons(id),
@@ -314,11 +436,11 @@ export async function handleCallback(
   switch (action) {
     case "ok": {
       promptsById.delete(id);
-      await event.answer({ message: "Starting download..." });
+      await event.answer({ message: "Queued" });
       try {
         await client.editMessage(peer, {
           message: prompt.promptMsgId,
-          text: `📥 <b>Starting download</b>\n<code>${escapeHtml(prompt.defaultName)}</code>`,
+          text: `📥 <b>Queued</b>\n<code>${escapeHtml(prompt.defaultName)}</code>`,
           parseMode: "html",
           linkPreview: false,
           buttons: [],
@@ -326,14 +448,17 @@ export async function handleCallback(
       } catch {
         // ignore
       }
-      void processUrl(client, peer, prompt.url, prompt.defaultName);
+      if (!key) return;
+      await enqueueAndStart(client, peer, key, {
+        url: prompt.url,
+        fileName: prompt.defaultName,
+      });
       return;
     }
     case "rn": {
       promptsById.delete(id);
       if (key) {
         renameByChat.set(key, {
-          promptId: id,
           url: prompt.url,
           defaultName: prompt.defaultName,
           promptMsgId: prompt.promptMsgId,
@@ -383,6 +508,53 @@ export async function handleCallback(
   }
 }
 
+async function enqueueAndStart(
+  client: TelegramClient,
+  peer: Api.TypeInputPeer,
+  key: string,
+  job: QueueJob,
+): Promise<void> {
+  let q = queueByChat.get(key);
+  if (!q) {
+    q = { jobs: [], processing: false };
+    queueByChat.set(key, q);
+  }
+  q.jobs.push(job);
+  if (q.processing) {
+    const position = q.jobs.length; // job we just pushed
+    await client.sendMessage(peer, {
+      message: `🕐 <b>Queued</b> (position ${position})\n<code>${escapeHtml(job.fileName)}</code>\nWill start when current job finishes.`,
+      parseMode: "html",
+      linkPreview: false,
+    });
+    return;
+  }
+  // Start the worker
+  void runQueue(client, peer, key);
+}
+
+async function runQueue(
+  client: TelegramClient,
+  peer: Api.TypeInputPeer,
+  key: string,
+): Promise<void> {
+  const q = queueByChat.get(key);
+  if (!q || q.processing) return;
+  q.processing = true;
+  try {
+    while (q.jobs.length > 0) {
+      const job = q.jobs.shift()!;
+      try {
+        await processUrl(client, peer, job.url, job.fileName);
+      } catch (err) {
+        logger.error({ err, job }, "queue job failed");
+      }
+    }
+  } finally {
+    q.processing = false;
+  }
+}
+
 async function processUrl(
   client: TelegramClient,
   peer: Api.TypeInputPeer,
@@ -424,9 +596,7 @@ async function processUrl(
 
     if (expectedSize > ABSOLUTE_MAX_BYTES) {
       await editStatus(
-        `❌ File is too large (${prettyBytes(expectedSize)}). Hard ceiling is ${prettyBytes(
-          ABSOLUTE_MAX_BYTES,
-        )}.`,
+        `❌ File is too large (${prettyBytes(expectedSize)}). Hard ceiling is ${prettyBytes(ABSOLUTE_MAX_BYTES)}.`,
       );
       return;
     }
@@ -481,6 +651,7 @@ async function processUrl(
       await uploadSingle(client, peer, editStatus, downloaded, {
         downloadSpeed,
         downloadElapsed,
+        tempDir,
       });
     }
   } catch (err) {
@@ -503,7 +674,7 @@ async function uploadSingle(
   peer: Api.TypeInputPeer,
   editStatus: (html: string) => Promise<void>,
   downloaded: DownloadResult,
-  meta: { downloadSpeed: number; downloadElapsed: number },
+  meta: { downloadSpeed: number; downloadElapsed: number; tempDir: string },
 ): Promise<void> {
   const resolvedMime =
     mimeTypes.lookup(downloaded.fileName) || "application/octet-stream";
@@ -512,6 +683,7 @@ async function uploadSingle(
   const isAudio = resolvedMime.startsWith("audio/");
 
   let videoMeta = null;
+  let thumbPath: string | null = null;
   if (isVideo) {
     await editStatus(
       [
@@ -520,10 +692,17 @@ async function uploadSingle(
         `Size: ${prettyBytes(downloaded.size)}`,
         `Avg: ${prettyBytes(meta.downloadSpeed)}/s in ${meta.downloadElapsed.toFixed(1)}s`,
         ``,
-        `🎬 Reading video metadata...`,
+        `🎬 Reading video metadata + generating thumbnail...`,
       ].join("\n"),
     );
     videoMeta = await probeVideo(downloaded.filePath);
+    if (videoMeta && videoMeta.duration > 0) {
+      thumbPath = await generateThumbnail({
+        videoPath: downloaded.filePath,
+        duration: videoMeta.duration,
+        destDir: meta.tempDir,
+      });
+    }
   }
 
   await editStatus(
@@ -573,7 +752,8 @@ async function uploadSingle(
     );
   }
 
-  await client.sendFile(peer, {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const sendOpts: Record<string, any> = {
     file: customFile,
     caption: `<code>${escapeHtml(downloaded.fileName)}</code>\n${prettyBytes(downloaded.size)}`,
     parseMode: "html",
@@ -581,14 +761,28 @@ async function uploadSingle(
     supportsStreaming: isVideo,
     attributes,
     workers: UPLOAD_WORKERS,
-    progressCallback: ((progress: number) => {
+    progressCallback: (progress: number) => {
       const transferred = Math.round(progress * downloaded.size);
       uploadThrottle.schedule({
         transferred,
         total: downloaded.size,
       });
-    }) as never,
-  });
+    },
+  };
+  if (thumbPath) {
+    try {
+      const thumbStat = await fsp.stat(thumbPath);
+      sendOpts["thumb"] = new CustomFile(
+        path.basename(thumbPath),
+        thumbStat.size,
+        thumbPath,
+      );
+    } catch {
+      // ignore
+    }
+  }
+
+  await client.sendFile(peer, sendOpts as Parameters<typeof client.sendFile>[1]);
   await uploadThrottle.flush();
 
   const uploadElapsed = (Date.now() - uploadStartedAt) / 1000;
@@ -604,7 +798,7 @@ async function uploadSingle(
   ];
   if (isVideo && videoMeta) {
     summary.push(
-      `🎬 Video: ${Math.round(videoMeta.duration)}s · ${videoMeta.width}×${videoMeta.height}`,
+      `🎬 Video: ${Math.round(videoMeta.duration)}s · ${videoMeta.width}×${videoMeta.height}${thumbPath ? " · 🖼 thumb" : ""}`,
     );
   }
   await editStatus(summary.join("\n"));
@@ -715,7 +909,6 @@ async function uploadInParts(
 
     totalUploaded += part.size;
 
-    // Free disk as we go
     try {
       await fsp.unlink(part.filePath);
     } catch {

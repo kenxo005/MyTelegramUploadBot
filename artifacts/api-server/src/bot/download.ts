@@ -260,8 +260,10 @@ export async function downloadWithGot(opts: {
   const { url, destDir, fileName, expectedSize, onProgress } = opts;
   const finalPath = path.join(destDir, fileName);
 
+  // Note: no `request` timeout — large downloads must be allowed to take hours.
+  // Newer got versions treat `request: 0` as "0ms = immediate timeout" instead
+  // of "no timeout", so we just omit the field.
   const stream = got.stream(url, {
-    timeout: { request: 0 },
     retry: { limit: 3 },
     headers: BROWSER_HEADERS,
   });
