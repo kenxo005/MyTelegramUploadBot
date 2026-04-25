@@ -110,6 +110,39 @@ function isHtmlLike(contentType?: string): boolean {
   return ct.includes("text/html") || ct.includes("application/xhtml");
 }
 
+/**
+ * Many premium-link CDNs encode an expiry timestamp in the URL query string.
+ * Common parameter names are: expiry, expires, exp, e, t, validuntil, ttl_end.
+ * Values may be in seconds or milliseconds since epoch.
+ *
+ * Returns the expired-at Date when the URL is *clearly* past its expiry,
+ * or null when no expiry is detected or it's still valid.
+ */
+function detectUrlExpiry(rawUrl: string): Date | null {
+  let u: URL;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  const candidates = ["expiry", "expires", "exp", "e", "validuntil", "ttl_end"];
+  for (const name of candidates) {
+    const v = u.searchParams.get(name);
+    if (!v) continue;
+    const num = Number(v);
+    if (!Number.isFinite(num) || num <= 0) continue;
+    // Heuristic: > 1e12 means milliseconds; otherwise seconds.
+    const ms = num > 1e12 ? num : num * 1000;
+    // Sanity: must be in the year 2001..2100 range to count as a real epoch.
+    if (ms < 1e12 || ms > 4e12) continue;
+    if (ms < Date.now()) {
+      return new Date(ms);
+    }
+    return null; // valid expiry, not expired
+  }
+  return null;
+}
+
 export function getWelcomeMessage(): string {
   return [
     "👋 <b>URL → Telegram Uploader</b>",
@@ -322,6 +355,23 @@ async function promptForUrl(
     parseMode: "html",
     linkPreview: false,
   });
+
+  // Catch obviously-dead premium-link CDN URLs before wasting time on probe.
+  const expiredAt = detectUrlExpiry(originalUrl);
+  if (expiredAt) {
+    await client.editMessage(peer, {
+      message: probing.id,
+      text: [
+        `⌛ <b>URL is expired</b>`,
+        `The link's <code>expiry</code> timestamp is <b>${escapeHtml(expiredAt.toISOString())}</b>, which has already passed.`,
+        ``,
+        `Premium-link CDNs sign their URLs with a short-lived token; once it's past the expiry no client can download from it. Open the source page again and copy a fresh link.`,
+      ].join("\n"),
+      parseMode: "html",
+      linkPreview: false,
+    });
+    return;
+  }
 
   let probe: ProbeResult | null = null;
   let probeError: string | undefined;

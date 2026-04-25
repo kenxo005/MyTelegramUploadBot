@@ -284,6 +284,19 @@ export async function downloadWithGot(opts: {
   return { filePath: finalPath, fileName, size: stat.size };
 }
 
+/**
+ * Returns true when an incoming size is "close enough" to the probed/expected size.
+ * Some servers report slightly different Content-Length than the actual byte count
+ * (e.g. transfer-encoding shenanigans), so we allow a 1% tolerance.
+ *
+ * If the expected size is unknown (0), we accept anything > 0.
+ */
+function isCompleteSize(actual: number, expected: number): boolean {
+  if (actual <= 0) return false;
+  if (expected <= 0) return true;
+  return actual >= expected * 0.99;
+}
+
 export async function downloadFile(opts: {
   url: string;
   destDir: string;
@@ -292,12 +305,46 @@ export async function downloadFile(opts: {
   onProgress: ProgressCallback;
   preferAria2: boolean;
 }): Promise<DownloadResult> {
+  const finalPath = path.join(opts.destDir, opts.fileName);
+  const errors: string[] = [];
+
   if (opts.preferAria2) {
     try {
-      return await downloadWithAria2(opts);
+      const r = await downloadWithAria2(opts);
+      if (isCompleteSize(r.size, opts.expectedSize)) return r;
+      const msg = `aria2c finished but file is ${r.size} bytes (expected ~${opts.expectedSize}). The server likely returned an error response. Retrying with single-stream...`;
+      logger.warn(msg);
+      errors.push(msg);
+      // Wipe the bad file so got can write fresh.
+      try {
+        await fsp.unlink(finalPath);
+      } catch {
+        // ignore
+      }
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
       logger.warn({ err }, "aria2c download failed, falling back to got");
+      errors.push(`aria2: ${msg}`);
+      try {
+        await fsp.unlink(finalPath);
+      } catch {
+        // ignore
+      }
     }
   }
-  return downloadWithGot(opts);
+
+  try {
+    const r = await downloadWithGot(opts);
+    if (isCompleteSize(r.size, opts.expectedSize)) return r;
+    errors.push(
+      `got: returned ${r.size} bytes, expected ~${opts.expectedSize}. The URL may be expired or the server is returning an error.`,
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    errors.push(`got: ${msg}`);
+  }
+
+  throw new Error(
+    `Download incomplete after all attempts.\n${errors.join("\n")}`,
+  );
 }
