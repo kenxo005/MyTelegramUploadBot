@@ -12,6 +12,32 @@ import { logger } from "../lib/logger";
 
 const ARIA2_BIN = "aria2c";
 
+const ARIA2_EXIT_CODES: Record<number, string> = {
+  1: "unknown error",
+  2: "timeout",
+  3: "resource not found",
+  4: "too many 'not found' errors",
+  5: "download too slow (lowest-speed-limit)",
+  6: "network problem",
+  7: "unfinished downloads",
+  8: "server doesn't support resume",
+  9: "not enough disk space",
+  10: "piece length mismatch",
+  11: "downloading same file already",
+  13: "file already exists",
+  14: "file rename failed",
+  15: "could not open existing file",
+  16: "could not create or truncate file",
+  17: "file I/O error",
+  18: "could not create directory",
+  19: "name resolution failed",
+  22: "bad HTTP response header",
+  23: "too many redirects",
+  24: "HTTP authorization failed",
+  29: "server overloaded (HTTP 503)",
+  32: "checksum validation failed",
+};
+
 // A realistic browser UA — many CDNs reject default Node/aria2 UAs.
 const BROWSER_UA =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
@@ -177,19 +203,23 @@ export async function downloadWithAria2(opts: {
   const args = [
     "--file-allocation=none",
     "--summary-interval=1",
-    "--console-log-level=warn",
-    "--download-result=hide",
+    "--console-log-level=notice",
+    "--download-result=full",
     "--check-certificate=true",
+    // 16 parallel ranges hammer some servers; 8 is a much safer default and
+    // still saturates most home connections.
     "-x",
-    "16",
+    "8",
     "-s",
-    "16",
-    "-k",
-    "1M",
+    "8",
+    "--min-split-size=10M",
     "--max-tries=5",
-    "--retry-wait=2",
+    "--retry-wait=3",
+    "--lowest-speed-limit=10K",
     "--allow-overwrite=true",
     "--auto-file-renaming=false",
+    "--continue=true",
+    "--remote-time=true",
     `--user-agent=${BROWSER_UA}`,
     "--header=Accept: */*",
     "--header=Accept-Language: en-US,en;q=0.9",
@@ -280,9 +310,11 @@ export async function downloadWithAria2(opts: {
         return;
       }
       if (code !== 0) {
+        const tail = (stderr.trim() || stdoutBuf.trim()).slice(-800);
+        const meaning = ARIA2_EXIT_CODES[code ?? -1] ?? "unknown error";
         reject(
           new Error(
-            `aria2c exited with code ${code}: ${stderr.slice(-500) || "no stderr"}`,
+            `aria2c exited with code ${code} (${meaning}): ${tail || "no output"}`,
           ),
         );
         return;
@@ -321,6 +353,10 @@ function parseAriaSize(num: string, unit: string): number {
 /**
  * Streaming download using got. Reliable fallback when aria2c is unavailable
  * or the URL refuses parallel range requests.
+ *
+ * Resumes from the existing file size if a partial file is present (e.g. when
+ * aria2 failed partway through a multi-GB download). Requires the server to
+ * support HTTP Range requests; if not, we restart from byte 0.
  */
 export async function downloadWithGot(opts: {
   url: string;
@@ -334,12 +370,56 @@ export async function downloadWithGot(opts: {
   if (controller) controller.throwIfCancelled();
   const finalPath = path.join(destDir, fileName);
 
+  // Resume support: if a partial file already exists, try to continue from
+  // that offset using HTTP Range. Falls back to a fresh download (truncating
+  // the partial) if the server returns 200 instead of 206.
+  //
+  // Safety: aria2 multi-connection downloads can leave SPARSE files where
+  // apparent size is much greater than actual on-disk data (chunks pwritten
+  // at high offsets create holes). Naively resuming from apparent size would
+  // produce a corrupted file with zero-filled gaps. So we only resume when
+  // the file is contiguously written (blocks*512 ≈ size). Otherwise we wipe
+  // it and re-download from byte 0.
+  let resumeFrom = 0;
+  try {
+    const existing = await fsp.stat(finalPath);
+    if (existing.isFile() && existing.size > 0) {
+      const allocated = (existing.blocks ?? 0) * 512;
+      const isContiguous = allocated >= existing.size * 0.98;
+      if (isContiguous) {
+        resumeFrom = existing.size;
+      } else {
+        logger.warn(
+          {
+            apparentSize: existing.size,
+            allocated,
+            fileName,
+          },
+          "partial file is sparse — discarding and restarting download to avoid corruption",
+        );
+        await fsp.unlink(finalPath);
+      }
+    }
+  } catch {
+    // no partial file
+  }
+  // Always clean up aria2's control file before a single-stream download —
+  // it would otherwise mislead a future aria2 retry.
+  try {
+    await fsp.unlink(`${finalPath}.aria2`);
+  } catch {
+    // ignore
+  }
+
+  const headers: Record<string, string> = { ...BROWSER_HEADERS };
+  if (resumeFrom > 0) headers.range = `bytes=${resumeFrom}-`;
+
   // Note: no `request` timeout — large downloads must be allowed to take hours.
   // Newer got versions treat `request: 0` as "0ms = immediate timeout" instead
   // of "no timeout", so we just omit the field.
   const stream = got.stream(url, {
     retry: { limit: 3 },
-    headers: BROWSER_HEADERS,
+    headers,
   });
 
   if (controller) {
@@ -353,16 +433,50 @@ export async function downloadWithGot(opts: {
   }
 
   let total = expectedSize;
+  let appendMode = false;
+  let resumeOffset = 0;
   stream.on("response", (res) => {
-    const len = res.headers["content-length"];
-    if (len) total = Number(len);
+    if (resumeFrom > 0 && res.statusCode === 206) {
+      // Server honored our resume request — append to the existing file.
+      appendMode = true;
+      resumeOffset = resumeFrom;
+      const range = res.headers["content-range"];
+      if (typeof range === "string") {
+        const slash = range.lastIndexOf("/");
+        if (slash !== -1) {
+          const t = Number(range.slice(slash + 1));
+          if (Number.isFinite(t)) total = t;
+        }
+      } else {
+        const len = res.headers["content-length"];
+        if (len) total = Number(len) + resumeFrom;
+      }
+      logger.info(
+        { resumeFrom, total, fileName },
+        "resuming download from partial file",
+      );
+    } else {
+      // No partial, or server ignored Range — start fresh.
+      const len = res.headers["content-length"];
+      if (len) total = Number(len);
+    }
   });
   stream.on("downloadProgress", (p: { transferred: number; total?: number }) => {
-    if (p.total) total = p.total;
-    onProgress(p.transferred, total);
+    if (!appendMode && p.total) total = p.total;
+    onProgress(resumeOffset + p.transferred, total);
   });
 
-  await pipeline(stream, createWriteStream(finalPath));
+  // We can't decide the write mode synchronously (need to see the response),
+  // so wait for the response event first, then pipe.
+  await new Promise<void>((resolve, reject) => {
+    stream.once("response", () => resolve());
+    stream.once("error", (err) => reject(err));
+  });
+
+  const writeStream = createWriteStream(finalPath, {
+    flags: appendMode ? "a" : "w",
+  });
+  await pipeline(stream, writeStream);
 
   const stat = await fsp.stat(finalPath);
   return { filePath: finalPath, fileName, size: stat.size };
@@ -390,35 +504,33 @@ export async function downloadFile(opts: {
   preferAria2: boolean;
   controller?: JobController;
 }): Promise<DownloadResult> {
-  const finalPath = path.join(opts.destDir, opts.fileName);
   const errors: string[] = [];
 
+  // Up to 2 aria2 attempts. The second attempt resumes from the partial file
+  // via aria2's --continue=true, so it picks up where the first left off
+  // instead of restarting from byte 0.
   if (opts.preferAria2) {
-    try {
-      const r = await downloadWithAria2(opts);
-      if (isCompleteSize(r.size, opts.expectedSize)) return r;
-      const msg = `aria2c finished but file is ${r.size} bytes (expected ~${opts.expectedSize}). The server likely returned an error response. Retrying with single-stream...`;
-      logger.warn(msg);
-      errors.push(msg);
-      // Wipe the bad file so got can write fresh.
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      if (opts.controller) opts.controller.throwIfCancelled();
       try {
-        await fsp.unlink(finalPath);
-      } catch {
-        // ignore
-      }
-    } catch (err) {
-      if (err instanceof CancellationError) throw err;
-      const msg = err instanceof Error ? err.message : String(err);
-      logger.warn({ err }, "aria2c download failed, falling back to got");
-      errors.push(`aria2: ${msg}`);
-      try {
-        await fsp.unlink(finalPath);
-      } catch {
-        // ignore
+        const r = await downloadWithAria2(opts);
+        if (isCompleteSize(r.size, opts.expectedSize)) return r;
+        const msg = `aria2c attempt ${attempt} finished but file is ${r.size} bytes (expected ~${opts.expectedSize}).`;
+        logger.warn(msg);
+        errors.push(msg);
+        if (attempt < 2) continue;
+      } catch (err) {
+        if (err instanceof CancellationError) throw err;
+        const msg = err instanceof Error ? err.message : String(err);
+        logger.warn({ err, attempt }, "aria2c download attempt failed");
+        errors.push(`aria2 attempt ${attempt}: ${msg}`);
+        if (attempt < 2) continue;
       }
     }
   }
 
+  // Final fallback: single-stream got with HTTP Range resume from whatever
+  // bytes aria2 already wrote. Avoid wiping the partial file here.
   try {
     const r = await downloadWithGot(opts);
     if (isCompleteSize(r.size, opts.expectedSize)) return r;
