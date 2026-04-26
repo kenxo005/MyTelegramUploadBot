@@ -21,6 +21,18 @@ export async function hasYtDlp(): Promise<boolean> {
   return cachedAvailable;
 }
 
+export async function extractDirectUrl(pageUrl: string) {
+  const info = await listFormats(pageUrl);
+  if (!info) return null;
+  const direct = info.formats.find((f) => f.kind === "video" && f.code === "best") ?? info.formats[0];
+  if (!direct) return null;
+  return {
+    url: pageUrl,
+    fileName: `${sanitizeBaseName(info.title)}.mp4`,
+    extractor: info.extractor,
+  };
+}
+
 interface YtDlpFormat {
   format_id?: string;
   ext?: string;
