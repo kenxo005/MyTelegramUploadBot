@@ -203,7 +203,14 @@ export async function downloadWithAria2(opts: {
   return new Promise<DownloadResult>((resolve, reject) => {
     const proc = spawn(ARIA2_BIN, args, { stdio: ["ignore", "pipe", "pipe"] });
     let stderr = "";
+    let stdoutBuf = "";
     let cancelled = false;
+    // Last accurate "completed bytes" parsed from aria2c stdout; preferred over
+    // fs.stat.size because aria2c writes to multiple offsets via pwrite, which
+    // makes the file appear at near-full size immediately (sparse holes).
+    let parsedCompleted = 0;
+    let parsedTotal = 0;
+
     if (controller) {
       controller.onCancel(() => {
         cancelled = true;
@@ -219,7 +226,17 @@ export async function downloadWithAria2(opts: {
     const poll = async () => {
       try {
         const stat = await fsp.stat(finalPath);
-        onProgress(stat.size, expectedSize);
+        // Prefer aria2c's parsed "completed" counter when we have one.
+        // Otherwise fall back to actual on-disk allocation (blocks * 512),
+        // which is sparse-aware. stat.size is unreliable here because aria2
+        // pwrites at high offsets early, inflating apparent size.
+        const actualOnDisk = (stat.blocks ?? 0) * 512;
+        const transferred =
+          parsedCompleted > 0
+            ? parsedCompleted
+            : Math.min(actualOnDisk, expectedSize || actualOnDisk);
+        const total = parsedTotal > 0 ? parsedTotal : expectedSize;
+        onProgress(transferred, total);
       } catch {
         // file may not exist yet
       }
@@ -228,8 +245,24 @@ export async function downloadWithAria2(opts: {
       void poll();
     }, 500);
 
-    proc.stdout.on("data", () => {
-      // not parsed; we use file size polling
+    proc.stdout.on("data", (chunk: Buffer) => {
+      stdoutBuf += chunk.toString();
+      // Keep only the last few KB to avoid unbounded growth on long downloads.
+      if (stdoutBuf.length > 8192) stdoutBuf = stdoutBuf.slice(-8192);
+      // aria2c summary line example:
+      //   [#abc123 1.2GiB/7.4GiB(16%) CN:16 DL:50MiB ETA:2m]
+      // We scan ALL matches in the buffer and take the latest.
+      const re =
+        /\[#[^\s]+\s+([\d.]+)([KMGTP]?i?B)\/([\d.]+)([KMGTP]?i?B)/g;
+      let m: RegExpExecArray | null;
+      let last: RegExpExecArray | null = null;
+      while ((m = re.exec(stdoutBuf)) !== null) last = m;
+      if (last) {
+        const completed = parseAriaSize(last[1]!, last[2]!);
+        const total = parseAriaSize(last[3]!, last[4]!);
+        if (completed > 0) parsedCompleted = completed;
+        if (total > 0) parsedTotal = total;
+      }
     });
     proc.stderr.on("data", (chunk: Buffer) => {
       stderr += chunk.toString();
@@ -263,6 +296,26 @@ export async function downloadWithAria2(opts: {
       }
     });
   });
+}
+
+function parseAriaSize(num: string, unit: string): number {
+  const n = Number(num);
+  if (!Number.isFinite(n)) return 0;
+  const u = unit.toUpperCase();
+  const mult: Record<string, number> = {
+    B: 1,
+    KIB: 1024,
+    MIB: 1024 ** 2,
+    GIB: 1024 ** 3,
+    TIB: 1024 ** 4,
+    PIB: 1024 ** 5,
+    KB: 1000,
+    MB: 1000 ** 2,
+    GB: 1000 ** 3,
+    TB: 1000 ** 4,
+    PB: 1000 ** 5,
+  };
+  return n * (mult[u] ?? 1);
 }
 
 /**
