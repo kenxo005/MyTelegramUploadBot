@@ -821,12 +821,11 @@ async function uploadSingle(
   };
   if (thumbPath) {
     try {
-      const thumbStat = await fsp.stat(thumbPath);
-      sendOpts["thumb"] = new CustomFile(
-        path.basename(thumbPath),
-        thumbStat.size,
-        thumbPath,
-      );
+      await fsp.access(thumbPath);
+      // gramjs's thumb handling only accepts a string path, browser File, or
+      // Buffer — passing a CustomFile triggers "Could not create file from
+      // [object Object]". Pass the path directly.
+      sendOpts["thumb"] = thumbPath;
     } catch {
       // ignore
     }
