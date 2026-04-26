@@ -22,6 +22,7 @@ import { generateThumbnail, probeVideo } from "./videoMeta";
 import { extractDirectUrl, hasYtDlp } from "./extractor";
 import { splitFile } from "./splitFile";
 import { escapeHtml, formatProgress, throttle } from "./progress";
+import { JobController, isCancellation } from "./jobController";
 
 // Telegram caps a single bot upload at 2 GB; we leave 1 MB headroom per part.
 const MAX_PART_BYTES = 2 * 1024 * 1024 * 1024 - 1024 * 1024;
@@ -65,6 +66,7 @@ interface PendingRename {
 interface QueueJob {
   url: string;
   fileName: string;
+  withThumbnail: boolean;
 }
 
 interface ChatQueue {
@@ -72,9 +74,23 @@ interface ChatQueue {
   processing: boolean;
 }
 
+interface ActiveJob {
+  controller: JobController;
+  fileName: string;
+}
+
+interface PendingThumbChoice {
+  url: string;
+  fileName: string;
+  promptMsgId: number;
+  createdAt: number;
+}
+
 const promptsById = new Map<string, PendingPrompt>();
 const renameByChat = new Map<string, PendingRename>();
 const queueByChat = new Map<string, ChatQueue>();
+const activeByChat = new Map<string, ActiveJob>();
+const thumbChoiceById = new Map<string, PendingThumbChoice>();
 
 function makeId(): string {
   return randomBytes(6).toString("hex");
@@ -102,6 +118,18 @@ function pruneExpired(): void {
   for (const [k, v] of renameByChat) {
     if (now - v.createdAt > PENDING_TTL_MS) renameByChat.delete(k);
   }
+  for (const [k, v] of thumbChoiceById) {
+    if (now - v.createdAt > PENDING_TTL_MS) thumbChoiceById.delete(k);
+  }
+}
+
+function isVideoMime(contentType?: string, fileName?: string): boolean {
+  if (contentType?.toLowerCase().startsWith("video/")) return true;
+  if (fileName) {
+    const m = mimeTypes.lookup(fileName);
+    if (m && m.startsWith("video/")) return true;
+  }
+  return false;
 }
 
 function isHtmlLike(contentType?: string): boolean {
@@ -154,12 +182,14 @@ export function getWelcomeMessage(): string {
     "• <code>/help</code> — same as /start",
     "• <code>/queue</code> — show your queued downloads",
     "• <code>/cancel</code> — clear the queue and any pending rename",
+    "• <code>/cancelupload</code> — abort the current download/upload",
     "",
     "<b>How it works</b>",
     "1. Paste a URL (or several at once — they'll queue up)",
     "2. Tap <b>✅ Use this name</b>, <b>✏️ Rename</b>, or <b>❌ Cancel</b>",
-    "3. I download with up to 16 parallel connections (aria2)",
-    "4. I upload with 16 parallel workers — videos get thumbnails, duration, and streaming support",
+    "3. For videos, choose <b>🖼 With thumbnail</b> or <b>⚡ Skip thumbnail</b> (faster)",
+    "4. I download with up to 16 parallel connections (aria2)",
+    "5. I upload with 16 parallel workers — videos get duration + streaming support",
     "",
     "<b>Page URLs</b>",
     "If you send a video page (YouTube, Vimeo, and 1000+ other sites supported by yt-dlp), I'll auto-extract the direct media URL.",
@@ -171,13 +201,35 @@ export function getWelcomeMessage(): string {
   ].join("\n");
 }
 
-function buildPromptButtons(id: string) {
+function buildPromptButtons(id: string, isVideo: boolean) {
+  if (isVideo) {
+    return [
+      [
+        Button.inline("🖼 With thumbnail", Buffer.from(`kw:${id}`)),
+        Button.inline("⚡ Skip thumbnail", Buffer.from(`ks:${id}`)),
+      ],
+      [
+        Button.inline("✏️ Rename", Buffer.from(`rn:${id}`)),
+        Button.inline("❌ Cancel", Buffer.from(`cn:${id}`)),
+      ],
+    ];
+  }
   return [
     [
       Button.inline("✅ Use this name", Buffer.from(`ok:${id}`)),
       Button.inline("✏️ Rename", Buffer.from(`rn:${id}`)),
     ],
     [Button.inline("❌ Cancel", Buffer.from(`cn:${id}`))],
+  ];
+}
+
+function buildThumbChoiceButtons(id: string) {
+  return [
+    [
+      Button.inline("🖼 With thumbnail", Buffer.from(`tw:${id}`)),
+      Button.inline("⚡ Skip thumbnail", Buffer.from(`ts:${id}`)),
+    ],
+    [Button.inline("❌ Cancel", Buffer.from(`tc:${id}`))],
   ];
 }
 
@@ -251,10 +303,7 @@ export async function handleMessage(
           if (defaultExt) newName += defaultExt;
         }
         renameByChat.delete(key);
-        await enqueueAndStart(client, peer, key, {
-          url: pending.url,
-          fileName: newName,
-        });
+        await proceedAfterFilename(client, peer, key, pending.url, newName);
         return;
       }
     }
@@ -283,13 +332,31 @@ export async function handleMessage(
         q.jobs.length = 0;
         await client.sendMessage(peer, {
           message: cleared
-            ? `🛑 Cleared ${cleared} queued job(s). Current upload (if any) will finish.`
+            ? `🛑 Cleared ${cleared} queued job(s). Current upload (if any) will finish — use /cancelupload to abort it too.`
             : "Nothing pending.",
         });
         return;
       }
     }
     await client.sendMessage(peer, { message: "Nothing pending." });
+    return;
+  }
+
+  if (text === "/cancelupload") {
+    if (key) {
+      const active = activeByChat.get(key);
+      if (active) {
+        active.controller.cancel("user requested /cancelupload");
+        await client.sendMessage(peer, {
+          message: `🛑 Cancelling current job: <code>${escapeHtml(active.fileName)}</code>`,
+          parseMode: "html",
+        });
+        return;
+      }
+    }
+    await client.sendMessage(peer, {
+      message: "Nothing actively running. Use /cancel to clear the queue.",
+    });
     return;
   }
 
@@ -443,6 +510,7 @@ async function promptForUrl(
     createdAt: Date.now(),
   });
 
+  const isVideo = isVideoMime(probe.contentType, probe.fileName);
   await client.editMessage(peer, {
     message: probing.id,
     text: buildPromptText({
@@ -455,7 +523,7 @@ async function promptForUrl(
     }),
     parseMode: "html",
     linkPreview: false,
-    buttons: buildPromptButtons(id),
+    buttons: buildPromptButtons(id, isVideo),
   });
 }
 
@@ -472,25 +540,73 @@ export async function handleCallback(
   const action = dataStr.slice(0, sep);
   const id = dataStr.slice(sep + 1);
 
+  const peerEntity = await event.getInputChat();
+  if (!peerEntity) return;
+  const peer = peerEntity as unknown as Api.TypeInputPeer;
+  const key = chatKey(event);
+
+  // Thumbnail-choice prompt actions (post-rename, when source is video).
+  if (action === "tw" || action === "ts" || action === "tc") {
+    const choice = thumbChoiceById.get(id);
+    if (!choice) {
+      await event.answer({ message: "This prompt has expired.", alert: true });
+      return;
+    }
+    thumbChoiceById.delete(id);
+    if (action === "tc") {
+      await event.answer({ message: "Cancelled" });
+      try {
+        await client.editMessage(peer, {
+          message: choice.promptMsgId,
+          text: `❌ Cancelled.`,
+          parseMode: "html",
+          buttons: [],
+        });
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    const withThumbnail = action === "tw";
+    await event.answer({ message: withThumbnail ? "With thumbnail" : "Skipping thumbnail" });
+    try {
+      await client.editMessage(peer, {
+        message: choice.promptMsgId,
+        text: `📥 <b>Queued</b> ${withThumbnail ? "🖼" : "⚡"}\n<code>${escapeHtml(choice.fileName)}</code>`,
+        parseMode: "html",
+        linkPreview: false,
+        buttons: [],
+      });
+    } catch {
+      // ignore
+    }
+    if (!key) return;
+    await enqueueAndStart(client, peer, key, {
+      url: choice.url,
+      fileName: choice.fileName,
+      withThumbnail,
+    });
+    return;
+  }
+
   const prompt = promptsById.get(id);
   if (!prompt) {
     await event.answer({ message: "This prompt has expired.", alert: true });
     return;
   }
 
-  const peerEntity = await event.getInputChat();
-  if (!peerEntity) return;
-  const peer = peerEntity as unknown as Api.TypeInputPeer;
-  const key = chatKey(event);
-
   switch (action) {
-    case "ok": {
+    case "ok":
+    case "kw":
+    case "ks": {
       promptsById.delete(id);
+      const withThumbnail = action === "kw"; // "ok" non-video, "ks" video skip
+      const noteIcon = action === "kw" ? "🖼" : action === "ks" ? "⚡" : "";
       await event.answer({ message: "Queued" });
       try {
         await client.editMessage(peer, {
           message: prompt.promptMsgId,
-          text: `📥 <b>Queued</b>\n<code>${escapeHtml(prompt.defaultName)}</code>`,
+          text: `📥 <b>Queued</b> ${noteIcon}\n<code>${escapeHtml(prompt.defaultName)}</code>`,
           parseMode: "html",
           linkPreview: false,
           buttons: [],
@@ -502,6 +618,7 @@ export async function handleCallback(
       await enqueueAndStart(client, peer, key, {
         url: prompt.url,
         fileName: prompt.defaultName,
+        withThumbnail,
       });
       return;
     }
@@ -558,6 +675,46 @@ export async function handleCallback(
   }
 }
 
+/**
+ * After the user has settled on a filename (either default or renamed), decide
+ * whether to ask the thumbnail question (for videos) or queue immediately.
+ */
+async function proceedAfterFilename(
+  client: TelegramClient,
+  peer: Api.TypeInputPeer,
+  key: string,
+  url: string,
+  fileName: string,
+): Promise<void> {
+  if (!isVideoMime(undefined, fileName)) {
+    await enqueueAndStart(client, peer, key, {
+      url,
+      fileName,
+      withThumbnail: false,
+    });
+    return;
+  }
+  const id = makeId();
+  const prompt = await client.sendMessage(peer, {
+    message: [
+      `🎬 <b>Thumbnail?</b>`,
+      `<code>${escapeHtml(fileName)}</code>`,
+      ``,
+      `🖼 <b>With thumbnail</b> — generates a preview frame (~1–5s extra)`,
+      `⚡ <b>Skip thumbnail</b> — faster, no preview image`,
+    ].join("\n"),
+    parseMode: "html",
+    linkPreview: false,
+    buttons: buildThumbChoiceButtons(id),
+  });
+  thumbChoiceById.set(id, {
+    url,
+    fileName,
+    promptMsgId: prompt.id,
+    createdAt: Date.now(),
+  });
+}
+
 async function enqueueAndStart(
   client: TelegramClient,
   peer: Api.TypeInputPeer,
@@ -594,10 +751,23 @@ async function runQueue(
   try {
     while (q.jobs.length > 0) {
       const job = q.jobs.shift()!;
+      const controller = new JobController();
+      activeByChat.set(key, { controller, fileName: job.fileName });
       try {
-        await processUrl(client, peer, job.url, job.fileName);
+        await processUrl(
+          client,
+          peer,
+          job.url,
+          job.fileName,
+          job.withThumbnail,
+          controller,
+        );
       } catch (err) {
         logger.error({ err, job }, "queue job failed");
+      } finally {
+        if (activeByChat.get(key)?.controller === controller) {
+          activeByChat.delete(key);
+        }
       }
     }
   } finally {
@@ -610,6 +780,8 @@ async function processUrl(
   peer: Api.TypeInputPeer,
   url: string,
   fileName: string,
+  withThumbnail: boolean,
+  controller: JobController,
 ): Promise<void> {
   const status = await client.sendMessage(peer, {
     message: [
@@ -675,11 +847,14 @@ async function processUrl(
       fileName,
       expectedSize,
       preferAria2: useAria2,
+      controller,
       onProgress: (transferred, total) => {
         downloadThrottle.schedule({ transferred, total });
       },
     });
     await downloadThrottle.flush();
+
+    controller.throwIfCancelled();
 
     if (downloaded.size > ABSOLUTE_MAX_BYTES) {
       await editStatus(
@@ -696,15 +871,25 @@ async function processUrl(
         downloadSpeed,
         downloadElapsed,
         tempDir,
+        controller,
       });
     } else {
       await uploadSingle(client, peer, editStatus, downloaded, {
         downloadSpeed,
         downloadElapsed,
         tempDir,
+        controller,
+        withThumbnail,
       });
     }
   } catch (err) {
+    if (isCancellation(err)) {
+      logger.info({ url, fileName }, "job cancelled by user");
+      await editStatus(
+        `🛑 <b>Cancelled</b>\n<code>${escapeHtml(fileName)}</code>`,
+      );
+      return;
+    }
     const errMsg = err instanceof Error ? err.message : String(err);
     logger.error({ err, url, fileName }, "processUrl failed");
     await editStatus(
@@ -724,8 +909,15 @@ async function uploadSingle(
   peer: Api.TypeInputPeer,
   editStatus: (html: string) => Promise<void>,
   downloaded: DownloadResult,
-  meta: { downloadSpeed: number; downloadElapsed: number; tempDir: string },
+  meta: {
+    downloadSpeed: number;
+    downloadElapsed: number;
+    tempDir: string;
+    controller: JobController;
+    withThumbnail: boolean;
+  },
 ): Promise<void> {
+  const { controller, withThumbnail } = meta;
   const resolvedMime =
     mimeTypes.lookup(downloaded.fileName) || "application/octet-stream";
   const isVideo = resolvedMime.startsWith("video/");
@@ -742,16 +934,20 @@ async function uploadSingle(
         `Size: ${prettyBytes(downloaded.size)}`,
         `Avg: ${prettyBytes(meta.downloadSpeed)}/s in ${meta.downloadElapsed.toFixed(1)}s`,
         ``,
-        `🎬 Reading video metadata + generating thumbnail...`,
+        withThumbnail
+          ? `🎬 Reading video metadata + generating thumbnail...`
+          : `🎬 Reading video metadata (skipping thumbnail)...`,
       ].join("\n"),
     );
     videoMeta = await probeVideo(downloaded.filePath);
-    if (videoMeta && videoMeta.duration > 0) {
+    controller.throwIfCancelled();
+    if (withThumbnail && videoMeta && videoMeta.duration > 0) {
       thumbPath = await generateThumbnail({
         videoPath: downloaded.filePath,
         duration: videoMeta.duration,
         destDir: meta.tempDir,
       });
+      controller.throwIfCancelled();
     }
   }
 
@@ -812,6 +1008,10 @@ async function uploadSingle(
     attributes,
     workers: UPLOAD_WORKERS,
     progressCallback: (progress: number) => {
+      if (controller.cancelled) {
+        // Throwing inside the gramjs progressCallback aborts the upload.
+        throw new Error("__CANCELLED__");
+      }
       const transferred = Math.round(progress * downloaded.size);
       uploadThrottle.schedule({
         transferred,
@@ -831,7 +1031,15 @@ async function uploadSingle(
     }
   }
 
-  await client.sendFile(peer, sendOpts as Parameters<typeof client.sendFile>[1]);
+  try {
+    await client.sendFile(peer, sendOpts as Parameters<typeof client.sendFile>[1]);
+  } catch (err) {
+    if (controller.cancelled || (err instanceof Error && err.message === "__CANCELLED__")) {
+      controller.cancel();
+      controller.throwIfCancelled();
+    }
+    throw err;
+  }
   await uploadThrottle.flush();
 
   const uploadElapsed = (Date.now() - uploadStartedAt) / 1000;
@@ -858,8 +1066,14 @@ async function uploadInParts(
   peer: Api.TypeInputPeer,
   editStatus: (html: string) => Promise<void>,
   downloaded: DownloadResult,
-  meta: { downloadSpeed: number; downloadElapsed: number; tempDir: string },
+  meta: {
+    downloadSpeed: number;
+    downloadElapsed: number;
+    tempDir: string;
+    controller: JobController;
+  },
 ): Promise<void> {
+  const { controller } = meta;
   const partCount = Math.ceil(downloaded.size / MAX_PART_BYTES);
   await editStatus(
     [
@@ -895,6 +1109,7 @@ async function uploadInParts(
     onProgress: (written, total) => splitThrottle.schedule({ written, total }),
   });
   await splitThrottle.flush();
+  controller.throwIfCancelled();
 
   const splitElapsed = (Date.now() - splitStarted) / 1000;
 
@@ -940,20 +1155,31 @@ async function uploadInParts(
     );
 
     const customFile = new CustomFile(part.fileName, part.size, part.filePath);
-    await client.sendFile(peer, {
-      file: customFile,
-      caption: `<code>${escapeHtml(part.fileName)}</code>\nPart ${part.index} / ${part.total} · ${prettyBytes(part.size)}`,
-      parseMode: "html",
-      forceDocument: true,
-      attributes: [
-        new Api.DocumentAttributeFilename({ fileName: part.fileName }),
-      ],
-      workers: UPLOAD_WORKERS,
-      progressCallback: ((progress: number) => {
-        const transferred = Math.round(progress * part.size);
-        partThrottle.schedule({ transferred, total: part.size });
-      }) as never,
-    });
+    try {
+      await client.sendFile(peer, {
+        file: customFile,
+        caption: `<code>${escapeHtml(part.fileName)}</code>\nPart ${part.index} / ${part.total} · ${prettyBytes(part.size)}`,
+        parseMode: "html",
+        forceDocument: true,
+        attributes: [
+          new Api.DocumentAttributeFilename({ fileName: part.fileName }),
+        ],
+        workers: UPLOAD_WORKERS,
+        progressCallback: ((progress: number) => {
+          if (controller.cancelled) {
+            throw new Error("__CANCELLED__");
+          }
+          const transferred = Math.round(progress * part.size);
+          partThrottle.schedule({ transferred, total: part.size });
+        }) as never,
+      });
+    } catch (err) {
+      if (controller.cancelled || (err instanceof Error && err.message === "__CANCELLED__")) {
+        controller.cancel();
+        controller.throwIfCancelled();
+      }
+      throw err;
+    }
     await partThrottle.flush();
 
     totalUploaded += part.size;

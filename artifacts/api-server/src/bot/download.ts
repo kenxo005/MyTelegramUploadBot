@@ -1,4 +1,6 @@
 import { spawn } from "node:child_process";
+import type { JobController } from "./jobController";
+import { CancellationError } from "./jobController";
 import { createWriteStream, promises as fsp } from "node:fs";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -166,8 +168,10 @@ export async function downloadWithAria2(opts: {
   fileName: string;
   expectedSize: number;
   onProgress: ProgressCallback;
+  controller?: JobController;
 }): Promise<DownloadResult> {
-  const { url, destDir, fileName, expectedSize, onProgress } = opts;
+  const { url, destDir, fileName, expectedSize, onProgress, controller } = opts;
+  if (controller) controller.throwIfCancelled();
   const finalPath = path.join(destDir, fileName);
 
   const args = [
@@ -199,6 +203,17 @@ export async function downloadWithAria2(opts: {
   return new Promise<DownloadResult>((resolve, reject) => {
     const proc = spawn(ARIA2_BIN, args, { stdio: ["ignore", "pipe", "pipe"] });
     let stderr = "";
+    let cancelled = false;
+    if (controller) {
+      controller.onCancel(() => {
+        cancelled = true;
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+      });
+    }
 
     let pollTimer: NodeJS.Timeout | null = null;
     const poll = async () => {
@@ -227,6 +242,10 @@ export async function downloadWithAria2(opts: {
 
     proc.once("exit", async (code) => {
       if (pollTimer) clearInterval(pollTimer);
+      if (cancelled) {
+        reject(new CancellationError());
+        return;
+      }
       if (code !== 0) {
         reject(
           new Error(
@@ -256,8 +275,10 @@ export async function downloadWithGot(opts: {
   fileName: string;
   expectedSize: number;
   onProgress: ProgressCallback;
+  controller?: JobController;
 }): Promise<DownloadResult> {
-  const { url, destDir, fileName, expectedSize, onProgress } = opts;
+  const { url, destDir, fileName, expectedSize, onProgress, controller } = opts;
+  if (controller) controller.throwIfCancelled();
   const finalPath = path.join(destDir, fileName);
 
   // Note: no `request` timeout — large downloads must be allowed to take hours.
@@ -267,6 +288,16 @@ export async function downloadWithGot(opts: {
     retry: { limit: 3 },
     headers: BROWSER_HEADERS,
   });
+
+  if (controller) {
+    controller.onCancel(() => {
+      try {
+        stream.destroy(new CancellationError());
+      } catch {
+        // ignore
+      }
+    });
+  }
 
   let total = expectedSize;
   stream.on("response", (res) => {
@@ -304,6 +335,7 @@ export async function downloadFile(opts: {
   expectedSize: number;
   onProgress: ProgressCallback;
   preferAria2: boolean;
+  controller?: JobController;
 }): Promise<DownloadResult> {
   const finalPath = path.join(opts.destDir, opts.fileName);
   const errors: string[] = [];
@@ -322,6 +354,7 @@ export async function downloadFile(opts: {
         // ignore
       }
     } catch (err) {
+      if (err instanceof CancellationError) throw err;
       const msg = err instanceof Error ? err.message : String(err);
       logger.warn({ err }, "aria2c download failed, falling back to got");
       errors.push(`aria2: ${msg}`);
@@ -340,6 +373,7 @@ export async function downloadFile(opts: {
       `got: returned ${r.size} bytes, expected ~${opts.expectedSize}. The URL may be expired or the server is returning an error.`,
     );
   } catch (err) {
+    if (err instanceof CancellationError) throw err;
     const msg = err instanceof Error ? err.message : String(err);
     errors.push(`got: ${msg}`);
   }
